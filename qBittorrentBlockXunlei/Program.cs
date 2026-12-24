@@ -13,6 +13,58 @@ using System.Windows.Forms;
 
 namespace qBittorrentBlockXunlei
 {
+    public sealed class QuickEditGuard : IDisposable
+    {
+        private const uint ENABLE_QUICK_EDIT = 0x0040;
+        private const uint ENABLE_EXTENDED_FLAGS = 0x0080;
+        private const int STD_INPUT_HANDLE = -10;
+
+        private readonly IntPtr _consoleHandle;
+        private readonly uint _originalMode;
+        private readonly bool _isModified;
+        private bool _isDisposed;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+
+        public QuickEditGuard()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                return;
+
+            _consoleHandle = GetStdHandle(STD_INPUT_HANDLE);
+            if (_consoleHandle == IntPtr.Zero || _consoleHandle == new IntPtr(-1))
+                return;
+
+            if (!GetConsoleMode(_consoleHandle, out _originalMode))
+                return;
+
+            uint newMode = _originalMode;
+            newMode &= ~ENABLE_QUICK_EDIT;
+            newMode |= ENABLE_EXTENDED_FLAGS;
+
+            if (SetConsoleMode(_consoleHandle, newMode))
+            {
+                _isModified = true;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_isDisposed || !_isModified)
+                return;
+
+            SetConsoleMode(_consoleHandle, _originalMode | ENABLE_EXTENDED_FLAGS);
+            _isDisposed = true;
+        }
+    }
+
     internal class Program
     {
         [DllImport("kernel32.dll")]
@@ -36,7 +88,10 @@ namespace qBittorrentBlockXunlei
         static NotifyIcon niTrayIcon;
         static bool bConsoleVisible = true;
 
-        static readonly string sVersion = "v261029";
+        // 將 Guard 提升為類別層級的靜態欄位，讓外部事件函式也能存取
+        static QuickEditGuard _quickEditGuard;
+
+        static readonly string sVersion = "v261224";
 
         static readonly Encoding eOutput = Console.OutputEncoding;
 
@@ -97,6 +152,10 @@ namespace qBittorrentBlockXunlei
 
             if ((sender != null) || (args != null))
                 Console.WriteLine(Environment.NewLine + "Ctrl-C is pressed!");
+
+            // 在結束前呼叫 Dispose() 還原快速編輯模式（使用 ?. 避免 null 例外）
+            _quickEditGuard?.Dispose();
+
             Console.OutputEncoding = eOutput;
             Thread.Sleep(iPauseBeforeExitMs);
             Environment.Exit(0);
@@ -122,42 +181,47 @@ namespace qBittorrentBlockXunlei
                 Console.Title = "qBittorrentBlockXunlei " + sVersion;
                 Console.OutputEncoding = Encoding.UTF8;
             }
-            Console.CancelKeyPress += new ConsoleCancelEventHandler(CCEHandler);
 
-            // 系統列模式
-            if (bStartInTray)
+            // 初始化並交由 using 區塊管理生命週期
+            using (_quickEditGuard = new QuickEditGuard())
             {
-                // 禁用 Console 的「關閉」按鈕
-                DisableCloseButton();
+                Console.CancelKeyPress += new ConsoleCancelEventHandler(CCEHandler);
 
-                // 隱藏 Console
-                var handle = GetConsoleWindow();
-                ShowWindow(handle, SW_HIDE);
-                bConsoleVisible = false;
-
-                // 初始化系統列圖示
-                InitialTrayIcon();
-
-                // 在背景執行
-                Task.Run(async () =>
+                // 系統列模式
+                if (bStartInTray)
                 {
-                    try
-                    {
-                        await RunMainLoopAsync(lsFilteredArgs.ToArray(), bRunInTerminal);
-                    }
-                    catch (Exception ex)
-                    {
-                        ShowErrorMessage("Fatal Error: " + ex.Message);
-                    }
-                });
+                    // 禁用 Console 的「關閉」按鈕
+                    DisableCloseButton();
 
-                // 啟動訊息迴圈，保持圖示運作
-                Application.Run();
-            }
-            // 原有的 Console 模式
-            else
-            {
-                RunMainLoopAsync(lsFilteredArgs.ToArray(), bRunInTerminal).GetAwaiter().GetResult();
+                    // 隱藏 Console
+                    var handle = GetConsoleWindow();
+                    ShowWindow(handle, SW_HIDE);
+                    bConsoleVisible = false;
+
+                    // 初始化系統列圖示
+                    InitialTrayIcon();
+
+                    // 在背景執行
+                    Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await RunMainLoopAsync(lsFilteredArgs.ToArray(), bRunInTerminal);
+                        }
+                        catch (Exception ex)
+                        {
+                            ShowErrorMessage("Fatal Error: " + ex.Message);
+                        }
+                    });
+
+                    // 啟動訊息迴圈，保持圖示運作
+                    Application.Run();
+                }
+                // 原有的 Console 模式
+                else
+                {
+                    RunMainLoopAsync(lsFilteredArgs.ToArray(), bRunInTerminal).GetAwaiter().GetResult();
+                }
             }
         }
 
